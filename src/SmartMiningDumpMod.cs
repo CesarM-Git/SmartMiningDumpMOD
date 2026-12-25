@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Reflection.Emit;
 using Mafi;
 using Mafi.Collections;
+using Mafi.Collections.ReadonlyCollections;
 using Mafi.Core;
 using Mafi.Core.Buildings.Mine;
 using Mafi.Core.Console;
@@ -77,6 +78,7 @@ public sealed class SmartMiningDumpMod : IMod, IDisposable
 
     // ── Cached tower list for dump job factory calls ────────────────────
     private Lyst<MineTower> m_towerCache = new Lyst<MineTower>();
+    private readonly Lyst<ProductQuantity> m_cargoView = new Lyst<ProductQuantity>();
 
     // ── Sim event delegates (stored for unsubscribe) ────────────────────
     private Action m_updateStartAction;
@@ -299,27 +301,20 @@ public sealed class SmartMiningDumpMod : IMod, IDisposable
                 return false;
             }
 
-            // Find TryCreateAndEnqueueJob method
-            // Signature: bool TryCreateAndEnqueueJob(Truck, Option<ProductProto>, ulong?, bool, IIndexable<MineTower>)
-            foreach (var method in m_dumpJobFactory.GetType().GetMethods(BindingFlags.Public | BindingFlags.Instance))
-            {
-                if (method.Name != "TryCreateAndEnqueueJob") continue;
-                var parms = method.GetParameters();
-                if (parms.Length >= 3 && parms[0].ParameterType == typeof(Truck))
-                {
-                    m_tryCreateDumpJob = method;
-                    Log.Info($"SmartMiningDumpMOD: Found DumpJobFactory.TryCreateAndEnqueueJob with {parms.Length} params.");
-                    break;
-                }
-            }
+            // Select the tower-scoped overload explicitly; another overload also
+            // starts with Truck but expects a registered output buffer.
+            m_tryCreateDumpJob = m_dumpJobFactory.GetType().GetMethod(
+                "TryCreateAndEnqueueJob", BindingFlags.Public | BindingFlags.Instance,
+                null, new[] { typeof(Truck), typeof(Option<ProductProto>), typeof(ulong?),
+                    typeof(bool), typeof(IIndexable<MineTower>) }, null);
 
             if (m_tryCreateDumpJob == null)
             {
-                Log.Error("SmartMiningDumpMOD: Could not find TryCreateAndEnqueueJob method!");
+                Log.Error("SmartMiningDumpMOD: Could not find tower-scoped TryCreateAndEnqueueJob(Truck, Option<ProductProto>, ulong?, bool, IIndexable<MineTower>)!");
                 return false;
             }
 
-            Log.Info("SmartMiningDumpMOD: DumpJobFactory resolved successfully.");
+            Log.Info($"SmartMiningDumpMOD: DumpJobFactory resolved tower-scoped method: {m_tryCreateDumpJob}.");
             return true;
         }
         catch (Exception ex)
@@ -888,21 +883,12 @@ public sealed class SmartMiningDumpMod : IMod, IDisposable
     /// </summary>
     internal bool TryEnqueueDumpJob(Truck truck, MineTower tower)
     {
-        // Mine trucks typically carry one product type — use FirstOrPhantom (no allocation)
-        var first = truck.Cargo.FirstOrPhantom;
-        if (first.IsEmpty)
+        // The job-search view expands mixed cargo into its members, then adds
+        // the mixed placeholder as a fallback, matching the vanilla provider.
+        truck.GetCargoViewForJobSearch(m_cargoView);
+        if (m_cargoView.IsEmpty)
         {
             RecordOutcome(tower, truck, "SKIP: Cargo became empty (race)");
-            return false;
-        }
-
-        ProductProto product = first.Product;
-
-        if (!tower.DumpableProducts.Contains(product))
-        {
-            RecordOutcome(tower, truck,
-                $"SKIP: cargo '{product.Id.Value}' not in tower's DumpableProducts " +
-                $"(count={tower.DumpableProducts.Count})");
             return false;
         }
 
@@ -915,19 +901,26 @@ public sealed class SmartMiningDumpMod : IMod, IDisposable
         for (int i = 0; i < inputCount; i++)
             m_towerCache.Add(inputTowers[i]);
 
-        bool success = InvokeDumpFactory(truck, product);
-        RecordOutcome(tower, truck,
-            success
-                ? $"DUMP ASSIGNED for '{product.Id.Value}' (cargo qty={first.Quantity.Value})"
-                : $"DUMP FAILED: factory returned false for '{product.Id.Value}' " +
-                  $"(towersInScope={m_towerCache.Count}, dumpDesigs={tower.ManagedDumpingDesignations.Count})");
-
-        if (success)
+        foreach (var cargo in m_cargoView)
         {
-            truck.DumpingOfAllCargoPending = true;
-            m_deactivateCannotDeliver?.Invoke(truck, null);
+            ProductProto product = cargo.Product;
+            if (product.DumpableProduct.IsNone ||
+                !tower.DumpableProducts.Contains(product.DumpableProduct.Value))
+                continue;
+
+            if (InvokeDumpFactory(truck, product))
+            {
+                RecordOutcome(tower, truck,
+                    $"DUMP ASSIGNED for '{product.Id.Value}' (cargo qty={cargo.Quantity.Value})");
+                truck.DumpingOfAllCargoPending = true;
+                m_deactivateCannotDeliver?.Invoke(truck, null);
+                return true;
+            }
         }
-        return success;
+        RecordOutcome(tower, truck,
+            $"DUMP SKIPPED or FAILED: no eligible cargo could be dumped " +
+            $"(towersInScope={m_towerCache.Count}, dumpDesigs={tower.ManagedDumpingDesignations.Count})");
+        return false;
     }
 
     /// <summary>
@@ -1687,7 +1680,7 @@ public sealed class SmartMiningDumpMod : IMod, IDisposable
                 }
                 else
                 {
-                    var first = truck.Cargo.FirstOrPhantom;
+                    var first = truck.Cargo;
                     cargoDesc = first.IsEmpty ? "<empty>" :
                         $"{first.Product.Id.Value} qty={first.Quantity.Value}";
                     if (!first.IsEmpty) cargoProduct = first.Product;
@@ -1702,9 +1695,7 @@ public sealed class SmartMiningDumpMod : IMod, IDisposable
                 if (!isWrapped)                              verdict = "NOT WRAPPED (will run vanilla logic next request)";
                 else if (truck.Cargo.IsEmpty)                verdict = "WRAPPED, empty cargo — next dump attempt on next loading";
                 else if (cargoProduct == null)               verdict = "WRAPPED, cargo race";
-                else if (!tower.DumpableProducts.Contains(cargoProduct))
-                                                             verdict = "WRAPPED, but cargo NOT in DumpableProducts → wrapper will fall through to vanilla";
-                else                                         verdict = "WRAPPED, cargo dumpable → wrapper will try dump on next job request";
+                else                                         verdict = "WRAPPED, loaded → wrapper will check cargo members for dumping on next job request";
 
                 sb.AppendLine($"    Truck {truck.Id}: HasJobs={truck.HasJobs}, " +
                     $"IsEnabled={truck.IsEnabled}, Wrapped={isWrapped}, Cargo={cargoDesc} → {verdict}");

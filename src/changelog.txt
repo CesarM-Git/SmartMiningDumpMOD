@@ -1,6 +1,13 @@
 Smart Mining Dump — Changelog
 ==============================
 
+v1.0.4
+------
+Compatibility and fixes:
+- Updated truck cargo handling for the current game API, including mixed loads.
+- Select the tower-scoped dumping job overload explicitly.
+- Minimum game version is now 0.8.9. Build and in-game verification are pending.
+
 v1.0.3
 ------
 Fixes:

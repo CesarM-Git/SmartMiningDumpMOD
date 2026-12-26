@@ -16,6 +16,7 @@ using Mafi.Core.Mods;
 using Mafi.Core.Products;
 using Mafi.Core.Prototypes;
 using Mafi.Core.Simulation;
+using Mafi.Core.Vehicles;
 using Mafi.Core.Vehicles.Jobs;
 using Mafi.Core.Vehicles.Trucks;
 using Mafi.Core.Vehicles.Trucks.JobProviders;
@@ -1634,7 +1635,7 @@ public sealed class SmartMiningDumpMod : IMod, IDisposable
         return $"Unrecognized state '{state}'. Use 'on' or 'off'.";
     }
 
-    [ConsoleCommand(documentation: "Per-tower-and-truck diagnostic dump for ALL toggled-ON mine towers. Shows IsEnabled, dump designations, DumpableProducts, AssignedInputTowers, and per-assigned-truck state (HasJobs, Cargo, IsEnabled). Run this WHILE trucks are misbehaving so we can see which condition is failing. Usage: smart_dump_diag")]
+    [ConsoleCommand(documentation: "Shows cargo members and storage routing diagnostics for toggled mine towers. Run while trucks are stuck. Usage: smart_dump_diag")]
     private string SmartDumpDiag()
     {
         if (DumpPreferenceManager.Instance == null)
@@ -1660,6 +1661,8 @@ public sealed class SmartMiningDumpMod : IMod, IDisposable
             sb.AppendLine($"  DumpingDesignations:  {tower.ManagedDumpingDesignations.Count}");
             sb.AppendLine($"  DumpableProducts:     [{dumpableProducts}]");
             sb.AppendLine($"  AssignedInputTowers:  {tower.AssignedInputTowers.Count}");
+            sb.AppendLine($"  AssignedStorages:     [{string.Join(", ", tower.AssignedInputStorages.Select(s => s.Id.ToString()))}]");
+            sb.AppendLine($"  AssignedSorters:      [{string.Join(", ", tower.AssignedInputOreSorters.Select(s => s.Id.ToString()))}]");
             sb.AppendLine($"  AssignedVehicles:     {tower.AllVehicles.Count}");
 
             // Pre-filter reasons mirror those in OnUpdateStart — but here we print
@@ -1699,11 +1702,87 @@ public sealed class SmartMiningDumpMod : IMod, IDisposable
 
                 sb.AppendLine($"    Truck {truck.Id}: HasJobs={truck.HasJobs}, " +
                     $"IsEnabled={truck.IsEnabled}, Wrapped={isWrapped}, Cargo={cargoDesc} → {verdict}");
+                if (truck.Cargo.IsNotEmpty)
+                {
+                    try
+                    {
+                        AppendStorageDiagnostics(sb, tower, truck);
+                    }
+                    catch (Exception ex)
+                    {
+                        sb.AppendLine($"      Storage diagnostics failed: {ex}");
+                    }
+                }
             }
             if (truckIdx == 0)
                 sb.AppendLine("    (no trucks assigned)");
         }
         return sb.ToString();
+    }
+
+    private void AppendStorageDiagnostics(System.Text.StringBuilder sb, MineTower tower, Truck truck)
+    {
+        var provider = s_trucksJobProviderField?.GetValue(tower);
+        var context = provider == null ? null : s_contextField?.GetValue(provider) as TruckJobProviderContext;
+        if (context == null || context.VehicleBuffersRegistry == null)
+        {
+            sb.AppendLine("      Storage diagnostics unavailable: tower provider context or registry missing.");
+            return;
+        }
+
+        var registry = context.VehicleBuffersRegistry;
+        var filter = m_resolver.Resolve<ITruckJobsFilterManager>();
+        var cargo = new Lyst<ProductQuantity>();
+        truck.GetCargoViewForJobSearch(cargo);
+        bool sorting = context.OreSortingPlantsManager.IsSortingRequiredFor(truck, isMineTruck: true);
+        sb.AppendLine($"      Members={truck.MemberCount}, SortingRequired={sorting}, " +
+            $"DumpPending={truck.DumpingOfAllCargoPending}, ZoneMask={truck.ZoneMask}");
+        if (context.VehicleLastOutputBufferManager.TryGetLastOutputBufferFor(truck, out var lastOutput))
+            sb.AppendLine($"      LastOutput={lastOutput.Entity.Id}, HasAssignedInputs={lastOutput.HasAssignedInputEntities}");
+        else
+            sb.AppendLine("      LastOutput=<none>");
+
+        foreach (var sorter in tower.AssignedInputOreSorters)
+        {
+            bool accepts = sorter.CanAcceptTruck(truck, out bool matching, out int needed);
+            sb.AppendLine($"      Sorter {sorter.Id}: accepts={accepts}, matching={matching}, " +
+                $"productsToAssign={needed}, rejectSingle={sorter.DoNotAcceptSingleProduct}");
+        }
+
+        var unreachable = context.UnreachablesManager.GetUnreachableEntitiesFor(truck);
+        foreach (var item in cargo)
+        {
+            sb.AppendLine($"      CargoSearch: {item.Product.Id.Value} qty={item.Quantity.Value}");
+            var preferred = registry.TryGetProductInputForVehicle(truck, item,
+                tower.AssignedInputStorages.SomeOption(), out bool hadAssigned, allowOnlyPreferredEntities: true);
+            sb.AppendLine($"        Preferred lookup: selected={(preferred.HasValue ? preferred.Value.Entity.Id.ToString() : "<none>")}, " +
+                $"hadAssigned={hadAssigned}, assignedSetEmpty={tower.AssignedInputStorages.Count == 0}");
+            var normal = registry.TryGetProductInputForVehicle(truck, item,
+                tower.AssignedInputStorages.SomeOption(), out bool normalHadAssigned);
+            sb.AppendLine($"        Normal lookup: selected={(normal.HasValue ? normal.Value.Entity.Id.ToString() : "<none>")}, hadAssigned={normalHadAssigned}");
+
+            foreach (var storage in tower.AssignedInputStorages)
+            {
+                var registered = registry.TryGetInputBuffer(storage, item.Product);
+                if (registered.IsNone)
+                {
+                    sb.AppendLine($"        Storage {storage.Id}: no registered input for {item.Product.Id.Value}");
+                    continue;
+                }
+
+                var buffer = registered.Value;
+                buffer.RefreshPriorities();
+                bool truckAllowed = buffer.IsTruckAllowed(truck, filter);
+                bool canServe = buffer.CanBeServedBy(truck, isBalancingJob: false);
+                sb.AppendLine($"        Storage {storage.Id}: enabled={buffer.IsEnabled}, " +
+                    $"available={buffer.IsAvailableCached}, remaining={buffer.RemainingCapacityCached.Value}, " +
+                    $"optimal={buffer.OptimalQuantityOrMaxCached.Value}, pending={buffer.PendingQuantity.Value}, " +
+                    $"priority={buffer.RawPriorityCached}, fallbackOnly={buffer.IsFallbackOnly}, " +
+                    $"unreachable={unreachable.Contains(buffer.Entity)}, truckAllowed={truckAllowed}, canServeNonPreferred={canServe}, " +
+                    $"zoneOverlap={(buffer.ZoneMask & truck.ZoneMask) != 0}, " +
+                    $"allowNonAssigned={storage.AllowNonAssignedOutput}");
+            }
+        }
     }
 
     [ConsoleCommand(documentation: "Toggles dump preference for a specific mine tower by ID. Usage: smart_dump <tower_entity_id>")]
